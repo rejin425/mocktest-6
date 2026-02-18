@@ -1,240 +1,117 @@
 from flask import Flask, render_template, request, redirect, session
 import os
-import pymysql
+import mysql.connector
 
 app = Flask(__name__)
-app.secret_key = "mocktest_secret"
-
-db = pymysql.connect(
-    host=os.environ.get("DB_HOST"),
-    user=os.environ.get("DB_USER"),
-    password=os.environ.get("DB_PASSWORD"),
-    database=os.environ.get("DB_NAME"),
-    port=25173
-)
-
-cursor = db.cursor()
+app.secret_key = os.environ.get("SECRET_KEY", "fallback-secret")
 
 
-# ---------- HOME ----------
-@app.route('/')
+# -------- DATABASE CONNECTION --------
+def get_db_connection():
+    try:
+        conn = mysql.connector.connect(
+            host=os.environ.get("DB_HOST"),
+            user=os.environ.get("DB_USER"),
+            password=os.environ.get("DB_PASSWORD"),
+            database=os.environ.get("DB_NAME")
+        )
+        return conn
+    except Exception as e:
+        print("DATABASE ERROR:", e)
+        return None
+
+
+# -------- HOME --------
+@app.route("/")
 def home():
-    return '''
-    <h2>Login</h2>
-    <form method="post" action="/login">
-        Username: <input name="username"><br><br>
-        Password: <input type="password" name="password"><br><br>
-        <button>Login</button>
-    </form>
-    <br>
-    <a href="/register">Register</a>
-    '''
+    return redirect("/login")
 
-# ---------- REGISTER ----------
-@app.route('/register', methods=['GET','POST'])
+
+# -------- REGISTER (STUDENT) --------
+@app.route("/register", methods=["GET", "POST"])
 def register():
-    if request.method == 'POST':
-        username = request.form['username']
-        password = request.form['password']
+    if request.method == "POST":
+        username = request.form.get("username")
+        password = request.form.get("password")
 
-        cur = db.cursor()
-        cur.execute("SELECT * FROM users WHERE username=%s",(username,))
-        if cur.fetchone():
-            return "Username already exists!"
+        conn = get_db_connection()
+        cursor = conn.cursor()
 
-        cur.execute("INSERT INTO users (username,password,role) VALUES (%s,%s,%s)",
-                    (username,password,'student'))
-        db.commit()
-        cur.close()
+        cursor.execute(
+            "INSERT INTO users (username, password, role) VALUES (%s, %s, %s)",
+            (username, password, "student")
+        )
+        conn.commit()
+        cursor.close()
+        conn.close()
 
-        return redirect('/')
+        return redirect("/login")
 
-    return '''
-    <h2>Register</h2>
-    <form method="post">
-        Username: <input name="username"><br><br>
-        Password: <input type="password" name="password"><br><br>
-        <button>Register</button>
-    </form>
-    '''
+    return render_template("register.html")
 
-# ---------- LOGIN ----------
-@app.route('/login', methods=['POST'])
+
+# -------- LOGIN --------
+@app.route("/login", methods=["GET", "POST"])
 def login():
-    username = request.form['username']
-    password = request.form['password']
+    if request.method == "POST":
+        username = request.form.get("username")
+        password = request.form.get("password")
 
-    cur = db.cursor()
-    cur.execute("SELECT * FROM users WHERE username=%s AND password=%s",
-                (username,password))
-    user = cur.fetchone()
-    cur.close()
+        conn = get_db_connection()
+        cursor = conn.cursor()
 
-    if user:
-        session['username'] = user[1]
-        session['role'] = user[3]
+        cursor.execute(
+            "SELECT id, role FROM users WHERE username=%s AND password=%s",
+            (username, password)
+        )
+        user = cursor.fetchone()
 
-        if user[3] == 'admin':
-            return redirect('/admin')
+        cursor.close()
+        conn.close()
+
+        if user:
+            session["user_id"] = user[0]
+            session["role"] = user[1]
+
+            if user[1] == "admin":
+                return redirect("/admin_dashboard")
+            else:
+                return redirect("/student_dashboard")
         else:
-            return redirect('/student')
+            return "Invalid Login"
 
-    return "Invalid Login"
+    return render_template("login.html")
 
-# ---------- ADMIN ----------
-@app.route('/admin')
-def admin():
-    if session.get('role') == 'admin':
-        return '''
-        <h2>Admin Dashboard</h2>
-        <a href="/upload_pdf">Upload Question PDF</a><br><br>
-        <a href="/results">View Results</a><br><br>
-        <a href="/logout">Logout</a>
-        '''
-    return redirect('/')
 
-# ---------- PDF UPLOAD ----------
-@app.route('/upload_pdf', methods=['GET','POST'])
-def upload_pdf():
+# -------- STUDENT DASHBOARD --------
+@app.route("/student_dashboard")
+def student_dashboard():
+    if "user_id" not in session or session.get("role") != "student":
+        return redirect("/login")
 
-    if session.get('role') != 'admin':
-        return redirect('/')
+    return render_template("student_dashboard.html")
 
-    if request.method == 'POST':
 
-        file = request.files['pdf_file']
-        pdf_reader = PyPDF2.PdfReader(file)
+# -------- ADMIN DASHBOARD --------
+@app.route("/admin_dashboard")
+def admin_dashboard():
+    if "user_id" not in session or session.get("role") != "admin":
+        return redirect("/login")
 
-        text = ""
-        for page in pdf_reader.pages:
-            text += page.extract_text() + "\n"
+    return render_template("admin_dashboard.html")
 
-        lines = text.split("\n")
 
-        question=""
-        options=[]
-        answer_key={}
-        reading_answers=False
-
-        cur = db.cursor()
-
-        for line in lines:
-            line=line.strip()
-
-            if "Answer Key" in line:
-                reading_answers=True
-                continue
-
-            if reading_answers:
-                if "." in line:
-                    parts=line.split(".")
-                    answer_key[parts[0].strip()] = parts[1].strip()
-                continue
-
-            if line and line[0].isdigit() and "." in line:
-
-                if question and len(options)==4:
-                    q_no = question.split(".")[0]
-                    correct = answer_key.get(q_no,"")
-
-                    cur.execute("""
-                        INSERT INTO questions
-                        (question,option_a,option_b,option_c,option_d,correct_answer)
-                        VALUES (%s,%s,%s,%s,%s,%s)
-                    """,(question,options[0],options[1],options[2],options[3],correct))
-
-                question=line
-                options=[]
-
-            elif line.startswith(("A)", "B)", "C)", "D)")):
-                options.append(line[3:].strip())
-
-        db.commit()
-        cur.close()
-
-        return "PDF Uploaded & Questions Inserted!"
-
-    return '''
-    <h2>Upload PDF</h2>
-    <form method="POST" enctype="multipart/form-data">
-        <input type="file" name="pdf_file">
-        <button>Upload</button>
-    </form>
-    '''
-
-# ---------- STUDENT ----------
-@app.route('/student')
-def student():
-    if session.get('role') == 'student':
-        return '''
-        <h2>Student Dashboard</h2>
-        <a href="/start_test">Start Test</a><br><br>
-        <a href="/logout">Logout</a>
-        '''
-    return redirect('/')
-
-# ---------- START TEST ----------
-@app.route('/start_test', methods=['GET','POST'])
-def start_test():
-
-    if session.get('role') != 'student':
-        return redirect('/')
-
-    cur = db.cursor()
-    cur.execute("SELECT * FROM questions")
-    questions = cur.fetchall()
-    cur.close()
-
-    if not questions:
-        return "<h3>No Questions Found in Database!</h3>"
-
-    if request.method == 'POST':
-        score=0
-        for q in questions:
-            selected=request.form.get(str(q[0]))
-            if selected == q[6]:
-                score+=1
-
-        cur=db.cursor()
-        cur.execute("INSERT INTO results (username,score) VALUES (%s,%s)",
-                    (session['username'],score))
-        db.commit()
-        cur.close()
-
-        return f"<h2>Your Score: {score}</h2><a href='/student'>Back</a>"
-
-    html="<h2>Mock Test</h2><form method='post'>"
-    for q in questions:
-        html+=f"<p>{q[1]}</p>"
-        html+=f"<input type='radio' name='{q[0]}' value='A'> {q[2]}<br>"
-        html+=f"<input type='radio' name='{q[0]}' value='B'> {q[3]}<br>"
-        html+=f"<input type='radio' name='{q[0]}' value='C'> {q[4]}<br>"
-        html+=f"<input type='radio' name='{q[0]}' value='D'> {q[5]}<br><hr>"
-
-    html+="<button>Submit</button></form>"
-    return html
-
-# ---------- RESULTS ----------
-@app.route('/results')
-def results():
-    cur=db.cursor()
-    cur.execute("SELECT * FROM results")
-    data=cur.fetchall()
-    cur.close()
-
-    html="<h2>Results</h2>"
-    for r in data:
-        html+=f"<p>{r[1]} - Score: {r[2]}</p>"
-
-    html+="<br><a href='/admin'>Back</a>"
-    return html
-
-@app.route('/logout')
+# -------- LOGOUT --------
+@app.route("/logout")
 def logout():
     session.clear()
-    return redirect('/')
+    return redirect("/login")
 
-if __name__=="__main__":
-    app.run(debug=True)
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 8080))
+    )
 
 
+    )
